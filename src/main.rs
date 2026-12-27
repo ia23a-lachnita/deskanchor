@@ -46,7 +46,7 @@ fn print_help() {
          \tdeskanchor stop            Stop background daemon completely\n\
          \tdeskanchor test [secs]     Spawn a delayed test window (default 4s) to verify behavior\n\
          \tdeskanchor startup on|off  Enable or disable launching at Windows startup\n\
-         \tdeskanchor daemon [-v]     Run daemon in foreground (for debugging)\n\
+         \tdeskanchor debug           Run live verbose log in this terminal (Ctrl+C to exit)\n\
          \tdeskanchor help            Show this help message"
     );
 }
@@ -357,6 +357,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "debug" => {
+            if send_command(WM_CMD_STOP).is_some() {
+                thread::sleep(Duration::from_millis(150));
+            }
+            println!("Running DeskAnchor in verbose debug mode (press Ctrl+C to stop)...");
+            match run_daemon(true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "daemon" => {
             let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
             match run_daemon(verbose) {

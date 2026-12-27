@@ -211,6 +211,9 @@ unsafe extern "system" fn notif_query_interface(
         return E_NOINTERFACE;
     }
     let r = &*riid;
+    if std::env::var_os("DESKANCHOR_DEBUG").is_some() {
+        eprintln!("[deskanchor] notif QI: {}", format_guid(r));
+    }
     if guid_eq(r, &IID_IUNKNOWN) || guid_eq(r, &IID_IVIRTUAL_DESKTOP_NOTIFICATION) {
         *ppv = this;
         notif_add_ref(this);
@@ -499,6 +502,83 @@ impl Drop for VDesktopApi {
             com_release(self.notif_service);
             com_release(self.views);
             com_release(self.manager);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::zeroed;
+    use std::ptr::null;
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW, RegisterClassW, ShowWindow,
+        TranslateMessage, DispatchMessageW, CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOWNOACTIVATE,
+        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    #[test]
+    fn verify_move_hwnd_to_other_desktop() {
+        let _com = ComGuard::init_sta().expect("COM init");
+        let api = VDesktopApi::connect().expect("VDesktopApi connect");
+        let cur = api.current_desktop_id().expect("current_desktop_id");
+        let all = api.list_desktop_ids().expect("list_desktop_ids");
+        assert!(!all.is_empty(), "expected at least 1 desktop");
+        let Some(other) = all.iter().find(|g| !guid_eq(g, &cur)) else {
+            return; // only 1 desktop exists
+        };
+
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            let cls: Vec<u16> = "DeskAnchorUnitTestWnd\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: cls.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                200,
+                100,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            let mut moved = Err(-1);
+            for _ in 0..20 {
+                let mut msg: MSG = zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                moved = api.move_hwnd_to_desktop(hwnd, other);
+                if moved.is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            DestroyWindow(hwnd);
+            assert!(moved.is_ok(), "move_hwnd_to_desktop failed: {:?}", moved);
         }
     }
 }

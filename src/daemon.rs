@@ -14,19 +14,18 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetAncestor,
-    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, TranslateMessage,
-    EVENT_OBJECT_SHOW, GA_ROOT, GWL_EXSTYLE, GW_OWNER, HWND_MESSAGE, MSG, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    KillTimer, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetTimer,
+    TranslateMessage, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
+    HWND_MESSAGE, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::process::{
     is_non_inheriting_parent, is_system_shell_ui, now_filetime, query_process_info,
     snapshot_recent_processes, FILETIME_TICKS_PER_SEC,
 };
-use crate::vdesktop::{
-    format_guid, guid_eq, pop_desktop_switches, ComGuard, VDesktopApi,
-};
+use crate::vdesktop::{format_guid, guid_eq, pop_desktop_switches, ComGuard, VDesktopApi};
 
 pub const CONTROL_WINDOW_CLASS: &str = "DeskAnchorControlWindow_v1";
 const SINGLETON_MUTEX: &str = "Local\\DeskAnchorDaemonSingleton_v1";
@@ -38,6 +37,10 @@ pub const WM_CMD_TOGGLE: u32 = WM_APP + 12;
 pub const WM_CMD_STATUS: u32 = WM_APP + 13;
 pub const WM_CMD_STOP: u32 = WM_APP + 14;
 pub const WM_CMD_GET_PID: u32 = WM_APP + 15;
+
+const TIMER_RETRY_ID: usize = 1;
+const TIMER_RETRY_MS: u32 = 50;
+const MAX_MOVE_RETRIES: u8 = 20; // up to ~1s for Explorer to register IApplicationView
 
 /// How long after launching an app (or switching desktops) we anchor newly shown windows.
 const LAUNCH_WINDOW_SECS: u64 = 60;
@@ -54,6 +57,13 @@ struct TrackedPid {
     recorded_at: u64,
 }
 
+struct PendingMove {
+    hwnd: HWND,
+    pid: u32,
+    target_desktop: GUID,
+    retries_left: u8,
+}
+
 struct DaemonState {
     api: VDesktopApi,
     enabled: bool,
@@ -63,6 +73,8 @@ struct DaemonState {
     switch_history: VecDeque<DesktopSwitch>,
     pid_desktops: HashMap<u32, TrackedPid>,
     seen_hwnds: HashSet<isize>,
+    pending_moves: Vec<PendingMove>,
+    retry_timer_active: bool,
     anchored_count: u32,
     taskbar_created_msg: u32,
     hwnd: HWND,
@@ -91,6 +103,9 @@ pub fn send_command(msg: u32) -> Option<isize> {
 
 impl DaemonState {
     fn on_desktop_switched(&mut self, old_id: GUID, new_id: GUID) {
+        if guid_eq(&old_id, &new_id) {
+            return;
+        }
         let now = now_filetime();
         self.current_desktop = new_id;
         self.last_switch_time = now;
@@ -127,6 +142,16 @@ impl DaemonState {
                 format_guid(&new_id),
                 self.pid_desktops.len()
             );
+        }
+    }
+
+    /// Fallback check in case a COM switch notification was missed.
+    fn sync_current_desktop(&mut self) {
+        if let Ok(actual) = self.api.current_desktop_id() {
+            if !guid_eq(&actual, &self.current_desktop) {
+                let old = self.current_desktop;
+                self.on_desktop_switched(old, actual);
+            }
         }
     }
 
@@ -212,9 +237,76 @@ impl DaemonState {
         Some(desk)
     }
 
-    fn on_window_shown(&mut self, hwnd: HWND) {
+    fn queue_retry_move(&mut self, hwnd: HWND, pid: u32, target_desktop: GUID) {
+        if self.pending_moves.iter().any(|p| p.hwnd == hwnd) {
+            return;
+        }
+        self.pending_moves.push(PendingMove {
+            hwnd,
+            pid,
+            target_desktop,
+            retries_left: MAX_MOVE_RETRIES,
+        });
+        if !self.retry_timer_active {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_RETRY_ID, TIMER_RETRY_MS, None);
+            }
+            self.retry_timer_active = true;
+        }
+    }
+
+    fn process_pending_moves(&mut self) {
+        let mut remaining = Vec::new();
+        let pending = std::mem::take(&mut self.pending_moves);
+
+        for mut item in pending {
+            if unsafe { IsWindow(item.hwnd) } == 0 {
+                continue;
+            }
+            match self.api.move_hwnd_to_desktop(item.hwnd, &item.target_desktop) {
+                Ok(()) => {
+                    self.seen_hwnds.insert(item.hwnd as isize);
+                    self.anchored_count = self.anchored_count.saturating_add(1);
+                    if self.verbose {
+                        eprintln!(
+                            "[deskanchor] anchored (retry) pid={} hwnd={:?} -> {}",
+                            item.pid,
+                            item.hwnd,
+                            format_guid(&item.target_desktop)
+                        );
+                    }
+                }
+                Err(hr) => {
+                    item.retries_left = item.retries_left.saturating_sub(1);
+                    if item.retries_left > 0 {
+                        remaining.push(item);
+                    } else if self.verbose {
+                        eprintln!(
+                            "[deskanchor] gave up moving pid={} hwnd={:?} hr=0x{:08X}",
+                            item.pid, item.hwnd, hr as u32
+                        );
+                    }
+                }
+            }
+        }
+
+        self.pending_moves = remaining;
+        if self.pending_moves.is_empty() && self.retry_timer_active {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_RETRY_ID);
+            }
+            self.retry_timer_active = false;
+        }
+    }
+
+    fn on_window_event(&mut self, hwnd: HWND, is_foreground: bool) {
         if !self.enabled || hwnd.is_null() {
             return;
+        }
+
+        // On foreground activation, do a cheap desktop sync in case a notification was missed.
+        if is_foreground {
+            self.sync_current_desktop();
         }
 
         let now = now_filetime();
@@ -234,14 +326,23 @@ impl DaemonState {
             if IsWindowVisible(hwnd) == 0 {
                 return;
             }
-            if GetAncestor(hwnd, GA_ROOT) != hwnd {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if root != hwnd {
                 return;
             }
-            if !GetWindow(hwnd, GW_OWNER).is_null() {
-                return;
-            }
+
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+                return;
+            }
+
+            // Allow unowned windows, WS_EX_APPWINDOW, or windows whose owner is hidden
+            // (common in wxWidgets/Qt/Delphi apps like Bambu Studio).
+            let owner = GetWindow(hwnd, GW_OWNER);
+            if !owner.is_null()
+                && (ex_style & WS_EX_APPWINDOW) == 0
+                && IsWindowVisible(owner) != 0
+            {
                 return;
             }
 
@@ -264,12 +365,11 @@ impl DaemonState {
                 return;
             }
 
-            self.seen_hwnds.insert(hwnd_key);
-
             if let Some(launch_desktop) = self.resolve_launch_desktop(pid, now) {
                 if !guid_eq(&launch_desktop, &self.current_desktop) {
                     match self.api.move_hwnd_to_desktop(hwnd, &launch_desktop) {
                         Ok(()) => {
+                            self.seen_hwnds.insert(hwnd_key);
                             self.anchored_count = self.anchored_count.saturating_add(1);
                             if self.verbose {
                                 eprintln!(
@@ -283,12 +383,15 @@ impl DaemonState {
                         Err(hr) => {
                             if self.verbose {
                                 eprintln!(
-                                    "[deskanchor] move failed pid={} hwnd={:?} hr=0x{:08X}",
+                                    "[deskanchor] move deferred pid={} hwnd={:?} hr=0x{:08X} (retrying)",
                                     pid, hwnd, hr as u32
                                 );
                             }
+                            self.queue_retry_move(hwnd, pid, launch_desktop);
                         }
                     }
+                } else {
+                    self.seen_hwnds.insert(hwnd_key);
                 }
             }
         }
@@ -310,7 +413,7 @@ impl DaemonState {
 
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
@@ -320,10 +423,11 @@ unsafe extern "system" fn win_event_proc(
     if id_object != OBJID_WINDOW || id_child != 0 || hwnd.is_null() {
         return;
     }
+    let is_fg = event == EVENT_SYSTEM_FOREGROUND;
     STATE.with(|cell| {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             if let Some(state) = borrow.as_mut() {
-                state.on_window_shown(hwnd);
+                state.on_window_event(hwnd, is_fg);
             }
         }
     });
@@ -347,6 +451,18 @@ unsafe extern "system" fn control_wnd_proc(
                     }
                 }
             });
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_RETRY_ID {
+                STATE.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(state) = borrow.as_mut() {
+                            state.process_pending_moves();
+                        }
+                    }
+                });
+            }
             0
         }
         WM_CMD_ENABLE => {
@@ -481,13 +597,15 @@ pub fn run_daemon(verbose: bool) -> Result<(), String> {
                 switch_history: VecDeque::with_capacity(32),
                 pid_desktops: HashMap::new(),
                 seen_hwnds: HashSet::new(),
+                pending_moves: Vec::new(),
+                retry_timer_active: false,
                 anchored_count: 0,
                 taskbar_created_msg,
                 hwnd,
             });
         });
 
-        let hook = SetWinEventHook(
+        let hook_show = SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_SHOW,
             null_mut(),
@@ -496,7 +614,22 @@ pub fn run_daemon(verbose: bool) -> Result<(), String> {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
-        if hook.is_null() {
+        let hook_fg = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if hook_show.is_null() || hook_fg.is_null() {
+            if !hook_show.is_null() {
+                UnhookWinEvent(hook_show);
+            }
+            if !hook_fg.is_null() {
+                UnhookWinEvent(hook_fg);
+            }
             DestroyWindow(hwnd);
             CloseHandle(mutex);
             return Err("Failed to install WinEventHook".into());
@@ -520,7 +653,8 @@ pub fn run_daemon(verbose: bool) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
 
-        UnhookWinEvent(hook);
+        UnhookWinEvent(hook_show);
+        UnhookWinEvent(hook_fg);
         STATE.with(|cell| {
             *cell.borrow_mut() = None;
         });
