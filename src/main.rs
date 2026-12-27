@@ -46,7 +46,8 @@ fn print_help() {
          \tdeskanchor stop            Stop background daemon completely\n\
          \tdeskanchor test [secs]     Spawn a delayed test window (default 4s) to verify behavior\n\
          \tdeskanchor startup on|off  Enable or disable launching at Windows startup\n\
-         \tdeskanchor daemon [-v]     Run daemon in foreground (for debugging)"
+         \tdeskanchor daemon [-v]     Run daemon in foreground (for debugging)\n\
+         \tdeskanchor help            Show this help message"
     );
 }
 
