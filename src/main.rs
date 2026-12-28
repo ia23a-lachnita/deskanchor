@@ -1,7 +1,3 @@
-mod daemon;
-mod process;
-mod vdesktop;
-
 use std::env;
 use std::mem::zeroed;
 use std::os::windows::process::CommandExt;
@@ -26,12 +22,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-use daemon::{
+use deskanchor::daemon::{
     find_daemon_window, run_daemon, send_command, to_wide, WM_CMD_DISABLE, WM_CMD_ENABLE,
     WM_CMD_GET_PID, WM_CMD_STATUS, WM_CMD_STOP, WM_CMD_TOGGLE,
 };
-use process::get_working_set_bytes;
-use vdesktop::{format_guid, guid_eq, ComGuard, VDesktopApi};
+use deskanchor::process::get_working_set_bytes;
+use deskanchor::vdesktop::{format_guid, guid_eq, ComGuard, VDesktopApi};
 
 fn print_help() {
     println!(
@@ -51,14 +47,27 @@ fn print_help() {
     );
 }
 
+fn find_daemon_exe() -> Result<(std::path::PathBuf, bool), String> {
+    let exe = env::current_exe().map_err(|e| format!("Failed to locate exe: {}", e))?;
+    if let Some(dir) = exe.parent() {
+        let gui_exe = dir.join("deskanchorw.exe");
+        if gui_exe.exists() {
+            return Ok((gui_exe, true));
+        }
+    }
+    Ok((exe, false))
+}
+
 fn spawn_daemon_background() -> Result<(), String> {
     if !find_daemon_window().is_null() {
         return Ok(());
     }
-    let exe = env::current_exe().map_err(|e| format!("Failed to locate exe: {}", e))?;
-    Command::new(exe)
-        .arg("daemon")
-        .creation_flags(CREATE_NO_WINDOW)
+    let (exe, is_gui) = find_daemon_exe()?;
+    let mut cmd = Command::new(exe);
+    if !is_gui {
+        cmd.arg("daemon");
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed to start daemon: {}", e))?;
 
@@ -68,7 +77,7 @@ fn spawn_daemon_background() -> Result<(), String> {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err("Daemon did not respond within 1.5s (try `deskanchor daemon -v` to see errors)".into())
+    Err("Daemon did not respond within 1.5s (try `deskanchor debug` to see errors)".into())
 }
 
 fn cmd_status() -> ExitCode {
@@ -126,15 +135,19 @@ fn cmd_startup(enable: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
         let res = if enable {
-            let exe = match env::current_exe() {
-                Ok(p) => p,
+            let (exe, is_gui) = match find_daemon_exe() {
+                Ok(pair) => pair,
                 Err(e) => {
                     RegCloseKey(hkey);
-                    eprintln!("Failed to get exe path: {}", e);
+                    eprintln!("{}", e);
                     return ExitCode::FAILURE;
                 }
             };
-            let cmd = format!("\"{}\" daemon", exe.display());
+            let cmd = if is_gui {
+                format!("\"{}\"", exe.display())
+            } else {
+                format!("\"{}\" daemon", exe.display())
+            };
             let wide = to_wide(&cmd);
             RegSetValueExW(
                 hkey,

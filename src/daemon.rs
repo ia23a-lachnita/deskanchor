@@ -14,11 +14,11 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetAncestor,
-    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    KillTimer, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetTimer,
-    TranslateMessage, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
-    HWND_MESSAGE, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, KillTimer, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SendMessageW, SetTimer, TranslateMessage, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
+    GWL_EXSTYLE, GW_OWNER, HWND_MESSAGE, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::process::{
@@ -103,7 +103,7 @@ pub fn send_command(msg: u32) -> Option<isize> {
 
 impl DaemonState {
     fn on_desktop_switched(&mut self, old_id: GUID, new_id: GUID) {
-        if guid_eq(&old_id, &new_id) {
+        if guid_eq(&old_id, &new_id) || guid_eq(&new_id, &self.current_desktop) {
             return;
         }
         let now = now_filetime();
@@ -260,7 +260,8 @@ impl DaemonState {
         let pending = std::mem::take(&mut self.pending_moves);
 
         for mut item in pending {
-            if unsafe { IsWindow(item.hwnd) } == 0 {
+            if self.seen_hwnds.contains(&(item.hwnd as isize)) || unsafe { IsWindow(item.hwnd) } == 0
+            {
                 continue;
             }
             match self.api.move_hwnd_to_desktop(item.hwnd, &item.target_desktop) {
@@ -334,6 +335,19 @@ impl DaemonState {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if (ex_style & WS_EX_TOOLWINDOW) != 0 {
                 return;
+            }
+
+            // Never touch Windows desktop/taskbar shell windows.
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                ) {
+                    return;
+                }
             }
 
             // Allow unowned windows, WS_EX_APPWINDOW, or windows whose owner is hidden
